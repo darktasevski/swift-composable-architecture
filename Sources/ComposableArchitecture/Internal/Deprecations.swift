@@ -3370,7 +3370,7 @@ extension StackState {
   }
 }
 
-extension TestStore {
+extension TestStoreWithMode where Mode == ExhaustiveTestStoreMode {
   @_disfavoredOverload
   @available(
     *,
@@ -3429,7 +3429,8 @@ extension TestStore {
   message:
     "Derive bindings directly from stores using '@ObservableState'. See the following migration guide for more information: https://swiftpackageindex.com/pointfreeco/swift-composable-architecture/main/documentation/composablearchitecture/migratingto1.7#BindingState"
 )
-extension TestStore where Action: BindableAction, State == Action.State {
+extension TestStoreWithMode
+where Mode == ExhaustiveTestStoreMode, Action: BindableAction, State == Action.State {
   public var bindings: BindingViewStore<State> {
     self._bindings(action: AnyCasePath())
   }
@@ -3621,7 +3622,7 @@ extension TaskResult {
   }
 }
 
-extension TestStore {
+extension TestStoreWithMode where Mode == ExhaustiveTestStoreMode {
   @available(
     *,
     deprecated,

@@ -259,10 +259,9 @@ import IssueReporting
 /// [conference talk][Composable-Architecture-at-Scale], and then later became integrated into the
 /// core library.
 ///
-/// Test stores are exhaustive by default, which means you must assert on every state change, and
-/// how ever effect feeds data back into the system, and you must make sure that all effects
-/// complete before the test is finished. To turn off exhaustivity you can set ``exhaustivity``
-/// to ``Exhaustivity/off``. When that is done the ``TestStore``'s behavior changes:
+/// With ``TestStore``, you must assert on each state change and action sent by effects, and wait
+/// for all effects to complete. Choose ``NonExhaustiveTestStore`` when the test only needs to
+/// assert on part of the feature's behavior:
 ///
 ///   * The trailing closures of ``send(_:assert:fileID:file:line:column:)-8f2pl`` and
 ///     ``receive(_:timeout:assert:fileID:file:line:column:)-8zqxk`` no longer need to assert on all
@@ -274,13 +273,6 @@ import IssueReporting
 ///     Any pending actions will be cleared.
 ///   * Tests are allowed to finish with unasserted, received actions and in-flight effects. No test
 ///     failures will be reported.
-///
-/// Non-exhaustive stores can be configured to report skipped assertions by configuring
-/// ``Exhaustivity/off(showSkippedAssertions:)``. When set to `true` the test store will have the
-/// added behavior that any unasserted change causes a grey, informational box to appear next to
-/// each assertion detailing the changes that were not asserted against. This allows you to see what
-/// information you are choosing to ignore without causing a test failure. It can be useful in
-/// tracking down bugs that happen in production but that aren't currently detected in tests.
 ///
 /// This style of testing is most useful for testing the integration of multiple features where you
 /// want to focus on just a certain slice of the behavior. Exhaustive testing can still be important
@@ -349,14 +341,13 @@ import IssueReporting
 ///
 /// Non-exhaustive testing allows us to test the high-level flow that we are concerned with, that of
 /// login causing the selected tab to switch to activity, without having to worry about what is
-/// happening inside the login feature. To do this, we can turn off ``TestStore/exhaustivity`` in
-/// the test store, and then just assert on what we are interested in:
+/// happening inside the login feature. Create a ``NonExhaustiveTestStore`` to assert on just
+/// the actions and state changes that matter:
 ///
 /// ```swift
-/// let store = TestStore(App.State()) {
+/// let store = NonExhaustiveTestStore(initialState: App.State()) {
 ///   App()
 /// }
-/// store.exhaustivity = .off  // ⬅️
 ///
 /// await store.send(\.login.submitButtonTapped)
 /// await store.receive(\.login.delegate.didLogin) {
@@ -370,9 +361,12 @@ import IssueReporting
 /// activity. Now the login feature is free to make any change it wants to make without affecting
 /// this integration test.
 ///
-/// Using ``Exhaustivity/off`` for ``TestStore/exhaustivity`` causes all un-asserted changes to pass
-/// without any notification. If you would like to see what test failures are being suppressed
-/// without actually causing a failure, you can use ``Exhaustivity/off(showSkippedAssertions:)``:
+/// To check the final state, call `try await store.settledState()`. The call waits for all of
+/// the effects to finish and folds their queued actions into state. If an effect is still running
+/// at the deadline, the call throws.
+///
+/// An exhaustive `TestStore` using the legacy `exhaustivity` setter can report skipped
+/// assertions with ``Exhaustivity/off(showSkippedAssertions:)``:
 ///
 /// ```swift
 /// let store = TestStore(initialState: App.State()) {
@@ -427,7 +421,7 @@ import IssueReporting
 /// [exhaustive-testing-in-tca]: https://www.merowing.info/exhaustive-testing-in-tca/
 /// [Composable-Architecture-at-Scale]: https://vimeo.com/751173570
 @preconcurrency @MainActor
-public final class TestStore<State: Equatable, Action> {
+public final class TestStoreWithMode<State: Equatable, Action, Mode: TestStoreMode> {
   /// The current dependencies of the test store.
   ///
   /// The dependencies define the execution context that your feature runs in. They can be modified
@@ -466,8 +460,7 @@ public final class TestStore<State: Equatable, Action> {
     _modify { yield &self.reducer.dependencies }
   }
 
-  /// The current exhaustivity level of the test store.
-  public var exhaustivity: Exhaustivity = .on
+  private var assertionExhaustivity = Mode.initialExhaustivity
 
   /// Serializes all async work to the main thread for the lifetime of the test store.
   public var useMainSerialExecutor: Bool {
@@ -475,17 +468,6 @@ public final class TestStore<State: Equatable, Action> {
     set { uncheckedUseMainSerialExecutor = newValue }
   }
   private let originalUseMainSerialExecutor = uncheckedUseMainSerialExecutor
-
-  /// The current state of the test store.
-  ///
-  /// When read from a trailing closure assertion in
-  /// ``send(_:assert:fileID:file:line:column:)-8f2pl`` or
-  /// ``receive(_:timeout:assert:fileID:file:line:column:)-8zqxk``, it will equal the `inout` state
-  /// passed to the
-  /// closure.
-  public var state: State {
-    self.reducer.state
-  }
 
   /// The default timeout used in all methods that take an optional timeout.
   ///
@@ -498,9 +480,9 @@ public final class TestStore<State: Equatable, Action> {
   private let filePath: StaticString
   private let line: UInt
   private let column: UInt
-  let reducer: TestReducer<State, Action>
+  let reducer: TestReducer<State, Action, Mode>
   private let sharedChangeTracker: SharedChangeTracker
-  private let store: Store<State, TestReducer<State, Action>.TestAction>
+  private let store: Store<State, TestReducer<State, Action, Mode>.TestAction>
 
   /// Returns `true` if the store's feature has been dismissed.
   public fileprivate(set) var isDismissed = false
@@ -539,7 +521,7 @@ public final class TestStore<State: Equatable, Action> {
       sharedChangeTracker.track(&$0)
       $0.navigationIDPath.append(NavigationID())
     } operation: {
-      TestReducer(Reduce(reducer()), initialState: initialState())
+      TestReducer<State, Action, Mode>(Reduce(reducer()), initialState: initialState())
     }
     self.fileID = fileID
     self.filePath = filePath
@@ -710,8 +692,8 @@ public final class TestStore<State: Equatable, Action> {
           Invoke "TestStore.assert" at the end of this test to assert against changes to shared \
           state.
           """,
-        expected: state,
-        actual: state,
+        expected: self.reducer.state,
+        actual: self.reducer.state,
         updateStateToExpectedResult: nil,
         skipUnnecessaryModifyFailure: true,
         fileID: fileID,
@@ -755,19 +737,56 @@ public final class TestStore<State: Equatable, Action> {
     return try await operation()
   }
 
-  /// Overrides the store's exhaustivity for a given operation.
-  ///
-  /// - Parameters:
-  ///   - exhaustivity: The exhaustivity.
-  ///   - operation: The operation.
-  public func withExhaustivity<R>(
+  fileprivate func _withExhaustivity<R>(
     _ exhaustivity: Exhaustivity,
     operation: () throws -> R
   ) rethrows -> R {
-    let previous = self.exhaustivity
-    defer { self.exhaustivity = previous }
-    self.exhaustivity = exhaustivity
+    let previous = self.assertionExhaustivity
+    defer { self.assertionExhaustivity = previous }
+    self.assertionExhaustivity = exhaustivity
     return try operation()
+  }
+}
+
+/// The default assertion mode for a test store.
+public protocol TestStoreMode {
+  static var initialExhaustivity: Exhaustivity { get }
+}
+
+public enum ExhaustiveTestStoreMode: TestStoreMode {
+  public static let initialExhaustivity: Exhaustivity = .on
+}
+
+public enum NonExhaustiveTestStoreMode: TestStoreMode {
+  public static let initialExhaustivity: Exhaustivity = .off
+}
+
+public typealias TestStore<State: Equatable, Action> =
+  TestStoreWithMode<State, Action, ExhaustiveTestStoreMode>
+
+/// A store that supports partial assertions and exposes state after its effects have settled.
+public typealias NonExhaustiveTestStore<State: Equatable, Action> =
+  TestStoreWithMode<State, Action, NonExhaustiveTestStoreMode>
+
+public typealias NonExhaustiveTestStoreOf<R: Reducer> =
+  NonExhaustiveTestStore<R.State, R.Action> where R.State: Equatable
+
+extension TestStoreWithMode where Mode == ExhaustiveTestStoreMode {
+  /// The current state of the test store.
+  ///
+  /// When read from a trailing closure assertion in
+  /// ``send(_:assert:fileID:file:line:column:)-8f2pl`` or
+  /// ``receive(_:timeout:assert:fileID:file:line:column:)-8zqxk``, it will equal the `inout` state
+  /// passed to the closure.
+  public var state: State {
+    self.reducer.state
+  }
+
+  /// The current exhaustivity level of the test store.
+  public var exhaustivity: Exhaustivity {
+    get { self.assertionExhaustivity }
+    @available(*, deprecated, message: "Construct a NonExhaustiveTestStore and use settledState() to read its state.")
+    set { self.assertionExhaustivity = newValue }
   }
 
   /// Overrides the store's exhaustivity for a given operation.
@@ -775,13 +794,71 @@ public final class TestStore<State: Equatable, Action> {
   /// - Parameters:
   ///   - exhaustivity: The exhaustivity.
   ///   - operation: The operation.
+  @available(*, deprecated, message: "Construct a NonExhaustiveTestStore and use settledState() to read its state.")
+  public func withExhaustivity<R>(
+    _ exhaustivity: Exhaustivity,
+    operation: () throws -> R
+  ) rethrows -> R {
+    try self._withExhaustivity(exhaustivity, operation: operation)
+  }
+
+  /// Overrides the store's exhaustivity for a given operation.
+  ///
+  /// - Parameters:
+  ///   - exhaustivity: The exhaustivity.
+  ///   - operation: The operation.
+  @available(*, deprecated, message: "Construct a NonExhaustiveTestStore and use settledState() to read its state.")
   public func withExhaustivity<R>(
     _ exhaustivity: Exhaustivity,
     operation: () async throws -> sending R
   ) async rethrows -> R {
-    let previous = self.exhaustivity
-    defer { self.exhaustivity = previous }
-    self.exhaustivity = exhaustivity
+    let previous = self.assertionExhaustivity
+    defer { self.assertionExhaustivity = previous }
+    self.assertionExhaustivity = exhaustivity
+    return try await operation()
+  }
+}
+
+public enum TestStoreSettlementError: Error {
+  case effectsStillRunning(timeout: Duration)
+}
+
+extension TestStoreWithMode where Mode == NonExhaustiveTestStoreMode {
+  /// Waits for all effects and incorporates their actions before returning the state.
+  ///
+  /// Throws if the effects do not finish within the given timeout or the wait is cancelled.
+  public func settledState(
+    timeout: Duration? = nil,
+    fileID: StaticString = #fileID,
+    file filePath: StaticString = #filePath,
+    line: UInt = #line,
+    column: UInt = #column
+  ) async throws -> State {
+    let timeout = timeout ?? self.timeout
+    let clock = ContinuousClock()
+    let deadline = clock.now.advanced(by: timeout)
+    await Task.megaYield()
+    while self.reducer.hasLiveEffects {
+      try Task.checkCancellation()
+      guard clock.now < deadline else {
+        throw TestStoreSettlementError.effectsStillRunning(timeout: timeout)
+      }
+      await Task.yield()
+    }
+    try Task.checkCancellation()
+    self._skipReceivedActions(
+      strict: false, fileID: fileID, file: filePath, line: line, column: column
+    )
+    return self.reducer.state
+  }
+
+  /// Requires exhaustive assertions for the actions handled within the operation.
+  public func withExhaustiveAssertions<R>(
+    operation: () async throws -> sending R
+  ) async rethrows -> R {
+    let previous = self.assertionExhaustivity
+    defer { self.assertionExhaustivity = previous }
+    self.assertionExhaustivity = .on
     return try await operation()
   }
 }
@@ -801,7 +878,7 @@ public final class TestStore<State: Equatable, Action> {
 /// ```
 public typealias TestStoreOf<R: Reducer> = TestStore<R.State, R.Action> where R.State: Equatable
 
-extension TestStore {
+extension TestStoreWithMode {
   /// Sends an action to the store and asserts when state changes.
   ///
   /// To assert on how state changes you can provide a trailing closure, and that closure is handed
@@ -918,7 +995,7 @@ extension TestStore {
         )
       }
 
-      switch self.exhaustivity {
+      switch self.assertionExhaustivity {
       case .on:
         break
       case .off(showSkippedAssertions: true):
@@ -927,7 +1004,7 @@ extension TestStore {
         self.reducer.receivedActions = []
       }
 
-      let expectedState = self.state
+      let expectedState = self.reducer.state
       let previousState = self.reducer.state
       let previousStackElementID = self.reducer.dependencies.stackElementID.incrementingCopy()
       let task = self.store.send(
@@ -947,7 +1024,7 @@ extension TestStore {
         }
       }
       do {
-        let currentState = self.state
+        let currentState = self.reducer.state
         let currentStackElementID = self.reducer.dependencies.stackElementID
         self.reducer.state = previousState
         self.reducer.dependencies.stackElementID = previousStackElementID
@@ -980,34 +1057,17 @@ extension TestStore {
       return .init(rawValue: task.rawValue, timeout: self.timeout)
     }
   }
+}
 
+extension TestStoreWithMode where Mode == ExhaustiveTestStoreMode {
   /// Assert against the current state of the store.
   ///
   /// The trailing closure provided is given a mutable argument that represents the current state,
   /// and you can provide any mutations you want to the state. If your mutations cause the argument
   /// to differ from the current state of the test store, a test failure will be triggered.
   ///
-  /// This tool is most useful in non-exhaustive test stores (see
-  /// <doc:TestingTCA#Non-exhaustive-testing>), which allow you to assert on a subset of the things
-  /// happening inside your features. For example, you can send an action in a child feature
-  /// without asserting on how many changes in the system, and then tell the test store to
-  /// ``finish(timeout:fileID:file:line:column:)-klnc`` by executing all of its effects, and finally
-  /// to ``skipReceivedActions(strict:fileID:file:line:column:)`` to receive all actions. After that
-  /// is done you can assert on the final state of the store:
-  ///
-  /// ```swift
-  /// store.exhaustivity = .off
-  /// await store.send(\.child.closeButtonTapped)
-  /// await store.finish()
-  /// await store.skipReceivedActions()
-  /// store.assert {
-  ///   $0.child = nil
-  /// }
-  /// ```
-  ///
-  /// > Note: This helper is only intended to be used with non-exhaustive test stores. It is not
-  /// needed in exhaustive test stores since any assertion you may make inside the trailing closure
-  /// has already been handled by a previous `send` or `receive`.
+  /// In a ``NonExhaustiveTestStore``, use `settledState()` to check final state after all
+  /// effects finish, or use the assertion closure on `send` or `receive` to check an action.
   ///
   /// - Parameters:
   ///   - updateStateToExpectedResult: A closure that asserts against the current state of the test
@@ -1023,7 +1083,7 @@ extension TestStore {
     line: UInt = #line,
     column: UInt = #column
   ) {
-    let expectedState = self.state
+    let expectedState = self.reducer.state
     let currentState = self.reducer.state
     do {
       try self.expectedStateShouldMatch(
@@ -1046,7 +1106,9 @@ extension TestStore {
       )
     }
   }
+}
 
+extension TestStoreWithMode {
   private func expectedStateShouldMatch(
     preamble: String = "",
     postamble: String = "",
@@ -1063,7 +1125,7 @@ extension TestStore {
       let skipUnnecessaryModifyFailure =
         skipUnnecessaryModifyFailure
         || self.sharedChangeTracker.hasChanges == true
-      if self.exhaustivity != .on {
+      if self.assertionExhaustivity != .on {
         self.sharedChangeTracker.reset()
       }
 
@@ -1079,13 +1141,13 @@ extension TestStore {
 
       let updateStateToExpectedResult = updateStateToExpectedResult.map { original in
         { (state: inout State) in
-          try XCTModifyLocals.$isExhaustive.withValue(self.exhaustivity == .on) {
+          try XCTModifyLocals.$isExhaustive.withValue(self.assertionExhaustivity == .on) {
             try original(&state)
           }
         }
       }
 
-      switch self.exhaustivity {
+      switch self.assertionExhaustivity {
       case .on:
         var expectedWhenGivenPreviousState = expected
         if let updateStateToExpectedResult {
@@ -1119,10 +1181,10 @@ extension TestStore {
         expected = expectedWhenGivenActualState
 
         if expectedWhenGivenActualState != actual {
-          self.withExhaustivity(.on) {
+          self._withExhaustivity(.on) {
             expectationFailure(expected: expectedWhenGivenActualState)
           }
-        } else if self.exhaustivity == .off(showSkippedAssertions: true)
+        } else if self.assertionExhaustivity == .off(showSkippedAssertions: true)
           && expectedWhenGivenActualState == actual
         {
           var expectedWhenGivenPreviousState = current
@@ -1152,7 +1214,7 @@ extension TestStore {
             }
           }
           expected = expectedWhenGivenPreviousState
-          if self.withExhaustivity(.on, operation: { expectedWhenGivenPreviousState != actual }) {
+          if self._withExhaustivity(.on, operation: { expectedWhenGivenPreviousState != actual }) {
             expectationFailure(expected: expectedWhenGivenPreviousState)
           } else {
             tryUnnecessaryModifyFailure()
@@ -1164,7 +1226,7 @@ extension TestStore {
 
       @MainActor
       func expectationFailure(expected: State) {
-        let difference = self.withExhaustivity(.on) {
+        let difference = self._withExhaustivity(.on) {
           diff(expected, actual, format: .proportional)
             .map { "\($0.indent(by: 4))\n\n(Expected: −, Actual: +)" }
               ?? """
@@ -1220,7 +1282,7 @@ extension TestStore {
   }
 }
 
-extension TestStore where Action: Equatable {
+extension TestStoreWithMode where Action: Equatable {
   private func _receive(
     _ expectedAction: Action,
     assert updateStateToExpectedResult: ((inout State) throws -> Void)? = nil,
@@ -1359,7 +1421,7 @@ extension TestStore where Action: Equatable {
   }
 }
 
-extension TestStore {
+extension TestStoreWithMode {
   private func _receive(
     _ isMatching: (Action) -> Bool,
     assert updateStateToExpectedResult: ((inout State) throws -> Void)? = nil,
@@ -1462,9 +1524,8 @@ extension TestStore {
   /// }
   /// ```
   ///
-  /// When the store's ``exhaustivity`` is set to anything other than ``Exhaustivity/off``, a grey
-  /// information box will show next to the `store.receive` line in Xcode letting you know what data
-  /// was in the effect that you chose not to assert on.
+  /// A legacy store configured with ``Exhaustivity/off(showSkippedAssertions:)`` set to
+  /// `true` reports the decoded action as a skipped assertion.
   ///
   /// If you only want to check that a particular action case was received, then you might find the
   /// ``receive(_:timeout:assert:fileID:file:line:column:)-53wic`` overload of this method more
@@ -1569,9 +1630,8 @@ extension TestStore {
   /// }
   /// ```
   ///
-  /// When the store's ``exhaustivity`` is set to anything other than ``Exhaustivity/off``, a grey
-  /// information box will show next to the `store.receive` line in Xcode letting you know what data
-  /// was in the effect that you chose not to assert on.
+  /// A legacy store configured with ``Exhaustivity/off(showSkippedAssertions:)`` set to
+  /// `true` reports the decoded action as a skipped assertion.
   ///
   /// - Parameters:
   ///   - actionCase: A case path identifying the case of an action to enum to receive
@@ -1663,9 +1723,8 @@ extension TestStore {
   /// await store.receive(\.delegate.success, "Hello!")
   /// ```
   ///
-  /// When the store's ``exhaustivity`` is set to anything other than ``Exhaustivity/off``, a grey
-  /// information box will show next to the `store.receive` line in Xcode letting you know what data
-  /// was in the effect that you chose not to assert on.
+  /// A legacy store configured with ``Exhaustivity/off(showSkippedAssertions:)`` set to
+  /// `true` reports the decoded action as a skipped assertion.
   ///
   /// - Parameters:
   ///   - actionCase: A case path identifying the case of an action to enum to receive
@@ -1743,7 +1802,7 @@ extension TestStore {
   ) {
     let updateStateToExpectedResult = updateStateToExpectedResult.map { original in
       { (state: inout State) in
-        try XCTModifyLocals.$isExhaustive.withValue(self.exhaustivity == .on) {
+        try XCTModifyLocals.$isExhaustive.withValue(self.assertionExhaustivity == .on) {
           try original(&state)
         }
       }
@@ -1760,7 +1819,7 @@ extension TestStore {
       return
     }
 
-    if self.exhaustivity != .on {
+    if self.assertionExhaustivity != .on {
       guard self.reducer.receivedActions.contains(where: { predicate($0.action) }) else {
         reportIssue(
           failureMessage(),
@@ -1815,7 +1874,7 @@ extension TestStore {
         column: column
       )
     } else {
-      let expectedState = self.state
+      let expectedState = self.reducer.state
       do {
         try self.expectedStateShouldMatch(
           expected: expectedState,
@@ -1855,7 +1914,7 @@ extension TestStore {
     while !Task.isCancelled {
       await Task.detached(priority: .background) { await Task.yield() }.value
 
-      switch self.exhaustivity {
+      switch self.assertionExhaustivity {
       case .on:
         guard self.reducer.receivedActions.isEmpty
         else { return }
@@ -1890,7 +1949,7 @@ extension TestStore {
         }
         reportIssue(
           """
-          Expected to receive \(self.exhaustivity == .on ? "an action" : "a matching action"), but \
+          Expected to receive \(self.assertionExhaustivity == .on ? "an action" : "a matching action"), but \
           received none\
           \(duration > .zero ? " after \(duration)" : "").
 
@@ -1907,7 +1966,7 @@ extension TestStore {
   }
 }
 
-extension TestStore {
+extension TestStoreWithMode {
   /// Sends an action to the store and asserts when state changes.
   ///
   /// This method is similar to ``send(_:assert:fileID:file:line:column:)-8f2pl``, except it allows
@@ -2008,7 +2067,7 @@ extension TestStore {
   }
 }
 
-extension TestStore {
+extension TestStoreWithMode {
   /// Clears the queue of received actions from effects.
   ///
   /// Can be handy if you are writing an exhaustive test for a particular part of your feature, but
@@ -2086,9 +2145,9 @@ extension TestStore {
 
       \(actions)
       """,
-      overrideExhaustivity: self.exhaustivity == .on
+      overrideExhaustivity: self.assertionExhaustivity == .on
         ? .off(showSkippedAssertions: true)
-        : self.exhaustivity,
+        : self.assertionExhaustivity,
       fileID: fileID,
       filePath: filePath,
       line: line,
@@ -2177,15 +2236,16 @@ extension TestStore {
 
       \(actions)
       """,
-      overrideExhaustivity: self.exhaustivity == .on
+      overrideExhaustivity: self.assertionExhaustivity == .on
         ? .off(showSkippedAssertions: true)
-        : self.exhaustivity,
+        : self.assertionExhaustivity,
       fileID: fileID,
       filePath: filePath,
       line: line,
       column: column
     )
-    self.reducer.inFlightEffects = []
+    self.reducer.skippedEffects.formUnion(self.reducer.inFlightEffects)
+    self.reducer.inFlightEffects.removeAll()
   }
 
   private func reportIssueHelper(
@@ -2196,7 +2256,7 @@ extension TestStore {
     line: UInt,
     column: UInt
   ) {
-    let exhaustivity = exhaustivity ?? self.exhaustivity
+    let exhaustivity = exhaustivity ?? self.assertionExhaustivity
     switch exhaustivity {
     case .on:
       reportIssue(message, fileID: fileID, filePath: filePath, line: line, column: column)
@@ -2345,14 +2405,18 @@ public struct TestStoreTask: Hashable, Sendable {
   }
 }
 
-class TestReducer<State: Equatable, Action>: Reducer {
+class TestReducer<State: Equatable, Action, Mode: TestStoreMode>: Reducer {
   let base: Reduce<State, Action>
   var dependencies: DependencyValues
   let effectDidSubscribe = AsyncStream.makeStream(of: Void.self)
   var inFlightEffects: Set<LongLivingEffect> = []
+  var skippedEffects: Set<LongLivingEffect> = []
+  var hasLiveEffects: Bool {
+    !self.inFlightEffects.isEmpty || !self.skippedEffects.isEmpty
+  }
   var receivedActions: [(action: Action, state: State)] = []
   var state: State
-  weak var store: TestStore<State, Action>?
+  weak var store: TestStoreWithMode<State, Action, Mode>?
 
   init(
     _ base: Reduce<State, Action>,
@@ -2368,7 +2432,7 @@ class TestReducer<State: Equatable, Action>: Reducer {
     var dependencies = self.dependencies
     let dismiss = dependencies.dismiss.dismiss
     dependencies.dismiss = DismissEffect { [weak store] in
-      store?.withExhaustivity(.off) {
+      store?._withExhaustivity(.off) {
         dismiss?()
         store?._skipInFlightEffects(strict: false)
         store?.isDismissed = true
@@ -2405,10 +2469,10 @@ class TestReducer<State: Equatable, Action>: Reducer {
               }
             },
             receiveCompletion: { [weak self] _ in
-              self?.inFlightEffects.remove(effect)
+              self?.removeEffect(effect)
             },
             receiveCancel: { [weak self] in
-              self?.inFlightEffects.remove(effect)
+              self?.removeEffect(effect)
             }
           )
           .map {
@@ -2422,6 +2486,11 @@ class TestReducer<State: Equatable, Action>: Reducer {
           }
       }
     }
+  }
+
+  private func removeEffect(_ effect: LongLivingEffect) {
+    self.inFlightEffects.remove(effect)
+    self.skippedEffects.remove(effect)
   }
 
   struct LongLivingEffect: Hashable {
@@ -2497,7 +2566,7 @@ public enum Exhaustivity: Equatable, Sendable {
   public static let off = Self.off(showSkippedAssertions: false)
 }
 
-extension TestStore {
+extension TestStoreWithMode {
   @available(
     *,
     unavailable,
