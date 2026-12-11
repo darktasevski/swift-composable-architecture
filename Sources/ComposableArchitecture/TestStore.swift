@@ -750,17 +750,21 @@ public final class TestStoreWithMode<State: Equatable, Action, Mode: TestStoreMo
 
 /// The default assertion mode for a test store.
 public protocol TestStoreMode {
+  /// The assertion mode applied when the store is constructed.
   static var initialExhaustivity: Exhaustivity { get }
 }
 
+/// Requires assertions on all state changes, actions, and effects.
 public enum ExhaustiveTestStoreMode: TestStoreMode {
   public static let initialExhaustivity: Exhaustivity = .on
 }
 
+/// Allows partial assertions and requires effect settlement for final state reads.
 public enum NonExhaustiveTestStoreMode: TestStoreMode {
   public static let initialExhaustivity: Exhaustivity = .off
 }
 
+/// An exhaustive test store with direct access to its assertion state.
 public typealias TestStore<State: Equatable, Action> =
   TestStoreWithMode<State, Action, ExhaustiveTestStoreMode>
 
@@ -768,6 +772,7 @@ public typealias TestStore<State: Equatable, Action> =
 public typealias NonExhaustiveTestStore<State: Equatable, Action> =
   TestStoreWithMode<State, Action, NonExhaustiveTestStoreMode>
 
+/// A non-exhaustive test store for a reducer's state and action types.
 public typealias NonExhaustiveTestStoreOf<R: Reducer> =
   NonExhaustiveTestStore<R.State, R.Action> where R.State: Equatable
 
@@ -837,8 +842,8 @@ extension TestStoreWithMode where Mode == NonExhaustiveTestStoreMode {
     let timeout = timeout ?? self.timeout
     let clock = ContinuousClock()
     let deadline = clock.now.advanced(by: timeout)
-    await Task.megaYield()
-    while self.reducer.hasLiveEffects {
+    // Publisher actions can still be queued for delivery after their upstream has completed.
+    while !self.store.effectCancellables.isEmpty {
       try Task.checkCancellation()
       guard clock.now < deadline else {
         throw TestStoreSettlementError.effectsStillRunning(timeout: timeout)
@@ -2157,7 +2162,7 @@ extension TestStoreWithMode {
     self.reducer.receivedActions = []
   }
 
-  /// Cancels any currently in-flight effects.
+  /// Ignores any currently in-flight effects for exhaustive assertions. The effects can continue running.
   ///
   /// Can be handy if you are writing an exhaustive test for a particular part of your feature, but
   /// you don't want to explicitly deal with all effects:
@@ -2177,7 +2182,7 @@ extension TestStoreWithMode {
   /// ```
   ///
   /// - Parameters:
-  ///   - strict: When `true` and there are no in-flight actions to cancel, a test failure
+  ///   - strict: When `true` and there are no in-flight effects to skip, a test failure
   ///   will be reported.
   ///   - fileID: The fileID.
   ///   - filePath: The filePath.
@@ -2244,7 +2249,6 @@ extension TestStoreWithMode {
       line: line,
       column: column
     )
-    self.reducer.skippedEffects.formUnion(self.reducer.inFlightEffects)
     self.reducer.inFlightEffects.removeAll()
   }
 
@@ -2410,10 +2414,6 @@ class TestReducer<State: Equatable, Action, Mode: TestStoreMode>: Reducer {
   var dependencies: DependencyValues
   let effectDidSubscribe = AsyncStream.makeStream(of: Void.self)
   var inFlightEffects: Set<LongLivingEffect> = []
-  var skippedEffects: Set<LongLivingEffect> = []
-  var hasLiveEffects: Bool {
-    !self.inFlightEffects.isEmpty || !self.skippedEffects.isEmpty
-  }
   var receivedActions: [(action: Action, state: State)] = []
   var state: State
   weak var store: TestStoreWithMode<State, Action, Mode>?
@@ -2469,10 +2469,10 @@ class TestReducer<State: Equatable, Action, Mode: TestStoreMode>: Reducer {
               }
             },
             receiveCompletion: { [weak self] _ in
-              self?.removeEffect(effect)
+              self?.inFlightEffects.remove(effect)
             },
             receiveCancel: { [weak self] in
-              self?.removeEffect(effect)
+              self?.inFlightEffects.remove(effect)
             }
           )
           .map {
@@ -2486,11 +2486,6 @@ class TestReducer<State: Equatable, Action, Mode: TestStoreMode>: Reducer {
           }
       }
     }
-  }
-
-  private func removeEffect(_ effect: LongLivingEffect) {
-    self.inFlightEffects.remove(effect)
-    self.skippedEffects.remove(effect)
   }
 
   struct LongLivingEffect: Hashable {

@@ -1,4 +1,4 @@
-# ``ComposableArchitecture/TestStore/exhaustivity``
+# ``ComposableArchitecture/TestStoreWithMode/exhaustivity``
 
 ## Topics
 

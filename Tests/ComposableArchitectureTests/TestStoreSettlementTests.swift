@@ -1,4 +1,6 @@
+@preconcurrency import Combine
 import ComposableArchitecture
+import Dispatch
 import Testing
 
 @MainActor
@@ -38,6 +40,18 @@ struct TestStoreSettlementTests {
     }
 
     let effect = await store.send(true)
+
+    await #expect(throws: TestStoreSettlementError.self) {
+      try await store.settledState(timeout: .zero)
+    }
+
+    await Task {
+      withUnsafeCurrentTask { $0?.cancel() }
+      await #expect(throws: CancellationError.self) {
+        try await store.settledState(timeout: .zero)
+      }
+    }.value
+
     await store.skipInFlightEffects()
 
     await #expect(throws: TestStoreSettlementError.self) {
@@ -49,5 +63,42 @@ struct TestStoreSettlementTests {
     await effect.finish()
     let state = try await store.settledState()
     #expect(state == 1)
+  }
+
+  @Test
+  func refusesAReadBeforeAScheduledPublisherSubscribes() async throws {
+    let scheduler = DispatchQueue.test
+    let store = NonExhaustiveTestStore(initialState: 0) {
+      Reduce<Int, Bool> { state, action in
+        if action {
+          return .publisher { Just(false).subscribe(on: scheduler) }
+        }
+        state += 1
+        return .none
+      }
+    }
+
+    await store.send(true)
+    await #expect(throws: TestStoreSettlementError.self) {
+      try await store.settledState(timeout: .zero)
+    }
+
+    await scheduler.advance()
+    let state = try await store.settledState()
+    #expect(state == 1)
+  }
+
+  @Test
+  func refusesAReadWhenTheCallerIsCancelled() async {
+    let store = NonExhaustiveTestStore(initialState: 0) {
+      Reduce<Int, Bool> { _, _ in .none }
+    }
+
+    await Task {
+      withUnsafeCurrentTask { $0?.cancel() }
+      await #expect(throws: CancellationError.self) {
+        try await store.settledState()
+      }
+    }.value
   }
 }

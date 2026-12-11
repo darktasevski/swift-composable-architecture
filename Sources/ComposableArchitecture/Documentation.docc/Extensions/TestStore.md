@@ -1,4 +1,4 @@
-# ``ComposableArchitecture/TestStore``
+# ``ComposableArchitecture/TestStoreWithMode``
 
 ## Topics
 
@@ -37,10 +37,11 @@
 
 While the most common way of interacting with a test store's state is via its
 ``send(_:assert:fileID:file:line:column:)-8f2pl`` and 
-``receive(_:timeout:assert:fileID:file:line:column:)-53wic`` methods, you may also access it 
-directly throughout a test.
+``receive(_:timeout:assert:fileID:file:line:column:)-53wic`` methods, exhaustive stores also expose `state` directly. Use `settledState()` to read final state
+from a non-exhaustive store after its effects have finished.
 
 - ``state``
+- `settledState()`
 
 ### Supporting types
 

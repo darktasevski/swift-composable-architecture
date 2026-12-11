@@ -1,4 +1,4 @@
-# ``ComposableArchitecture/TestStore/dependencies``
+# ``ComposableArchitecture/TestStoreWithMode/dependencies``
 
 ## Topics
 

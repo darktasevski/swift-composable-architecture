@@ -447,14 +447,13 @@ Doing this with exhaustive testing is verbose, and there are a few problems with
 
 Non-exhaustive testing allows us to test the high-level flow that we are concerned with, that of
 login causing the selected tab to switch to activity, without having to worry about what is
-happening inside the login feature. To do this, we can turn off ``TestStore/exhaustivity`` in the
-test store, and then just assert on what we are interested in:
+happening inside the login feature. Use a ``NonExhaustiveTestStore`` to assert on specific actions
+and state changes.
 
 ```swift
-let store = TestStore(initialState: AppFeature.State()) {
+let store = NonExhaustiveTestStore(initialState: AppFeature.State()) {
   AppFeature()
 }
-store.exhaustivity = .off  // ⬅️
 
 await store.send(\.login.submitButtonTapped)
 await store.receive(\.login.delegate.didLogin) {
@@ -468,9 +467,13 @@ we get the `didLogin` delegate action and that causes the selected tab to flip t
 the login feature is free to make any change it wants to make without affecting this integration
 test.
 
-Using ``Exhaustivity/off`` for ``TestStore/exhaustivity`` causes all un-asserted changes to pass
-without any notification. If you would like to see what test failures are being suppressed without
-actually causing a failure, you can use ``Exhaustivity/off(showSkippedAssertions:)``:
+For a final-state check, call `try await store.settledState()`. It waits for the store's running
+effects, folds queued actions into its state, and throws if the effects cannot settle within its
+timeout. Use a `send` or `receive` assertion closure to observe a specific action while effects
+are still running.
+
+The legacy mutable exhaustivity API supports informational diagnostics for skipped assertions
+via ``Exhaustivity/off(showSkippedAssertions:)``.
 
 ```swift
 let store = TestStore(initialState: AppFeature.State()) {
@@ -532,8 +535,6 @@ action is sent:
 
 ```swift
 let store = TestStore(/* ... */)
-// ℹ️ "on" is the default so technically this is not needed
-store.exhaustivity = .on
 
 await store.send(.buttonTapped) {
   $0  // Represents the state *before* the action was sent
@@ -547,8 +548,7 @@ Non-exhaustive test stores flip this on its head. In such a test store, the `$0`
 trailing closure of `send` represents the state _after_ the action was sent:
 
 ```swift
-let store = TestStore(/* ... */)
-store.exhaustivity = .off
+let store = NonExhaustiveTestStore(/* ... */)
 
 await store.send(.buttonTapped) {
   $0  // Represents the state *after* the action was sent
@@ -584,7 +584,6 @@ element to prove that the reducer does the same work.
 However, in a non-exhaustive store this will not work:
 
 ```swift
-store.exhaustivity = .off
 await store.send(.removeButtonTapped) {
   $0.values.removeLast()  // ❌
 }
@@ -601,7 +600,6 @@ mutation. Instead you must perform an "absolute" mutation, where you fully repla
 with its final value:
 
 ```swift
-store.exhaustivity = .off
 await store.send(.removeButtonTapped) {
   $0.values = []
 }
@@ -611,13 +609,12 @@ Or you can weaken the assertion by asserting only on the count of its elements r
 content of the element:
 
 ```swift
-store.exhaustivity = .off
 await store.send(.removeButtonTapped) {
   XCTAssertEqual($0.values.count, 0)
 }
 ```
 
-Further, when using non-exhaustive test stores that also show skipped assertions (via
+With the legacy mutable exhaustivity API, when showing skipped assertions (via
 ``Exhaustivity/off(showSkippedAssertions:)``), then there is another caveat to keep in mind. In
 such test stores, the trailing closure of ``TestStore/send(_:assert:fileID:file:line:column:)-8f2pl`` is invoked
 _twice_ by the test store. First with `$0` representing the state after the action is sent to see if
