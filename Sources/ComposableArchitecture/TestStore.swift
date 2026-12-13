@@ -842,15 +842,15 @@ extension TestStoreWithMode where Mode == NonExhaustiveTestStoreMode {
     let timeout = timeout ?? self.timeout
     let clock = ContinuousClock()
     let deadline = clock.now.advanced(by: timeout)
+    try Task.checkCancellation()
     // Publisher actions can still be queued for delivery after their upstream has completed.
     while !self.store.effectCancellables.isEmpty {
+      await Task.yield()
       try Task.checkCancellation()
       guard clock.now < deadline else {
         throw TestStoreSettlementError.effectsStillRunning(timeout: timeout)
       }
-      await Task.yield()
     }
-    try Task.checkCancellation()
     self._skipReceivedActions(
       strict: false, fileID: fileID, file: filePath, line: line, column: column
     )

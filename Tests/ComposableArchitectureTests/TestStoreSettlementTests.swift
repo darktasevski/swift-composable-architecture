@@ -89,6 +89,35 @@ struct TestStoreSettlementTests {
   }
 
   @Test
+  func refusesCompletionAfterTheDeadlineWhileTheMainActorWasBusy() async throws {
+    let subject = PassthroughSubject<Int, Never>()
+    let store = NonExhaustiveTestStore(initialState: 0) {
+      Reduce<Int, Int> { state, action in
+        guard action == 0 else {
+          state = action
+          return .none
+        }
+        return .publisher { subject }
+      }
+    }
+    await store.send(0)
+    DispatchQueue.main.async {
+      // Complete synchronously after the deadline, before the waiter can resume.
+      let deadline = ContinuousClock.now.advanced(by: .milliseconds(10))
+      while ContinuousClock.now < deadline {}
+      subject.send(1)
+      subject.send(completion: .finished)
+    }
+    do {
+      _ = try await store.settledState(timeout: .milliseconds(2))
+      Issue.record("Accepted a late completion")
+    } catch TestStoreSettlementError.effectsStillRunning {
+    }
+    let state = try await store.settledState()
+    #expect(state == 1)
+  }
+
+  @Test
   func refusesAReadWhenTheCallerIsCancelled() async {
     let store = NonExhaustiveTestStore(initialState: 0) {
       Reduce<Int, Bool> { _, _ in .none }
