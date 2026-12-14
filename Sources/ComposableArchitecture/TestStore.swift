@@ -552,7 +552,10 @@ public final class TestStoreWithMode<State: Equatable, Action, Mode: TestStoreMo
     line: UInt = #line,
     column: UInt = #column
   ) async {
-    self.assertNoReceivedActions(fileID: fileID, filePath: filePath, line: line, column: column)
+    // Include actions delivered during the wait, before a scoped assertion restores its mode.
+    defer {
+      self.assertNoReceivedActions(fileID: fileID, filePath: filePath, line: line, column: column)
+    }
     Task.cancel(id: OnFirstAppearID())
     let duration = duration ?? self.timeout
     let clock = ContinuousClock()

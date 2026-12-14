@@ -118,6 +118,28 @@ struct TestStoreSettlementTests {
   }
 
   @Test
+  func exhaustiveFinishRejectsAnActionDeliveredWhileWaiting() async {
+    let subject = PassthroughSubject<Int, Never>()
+    let store = NonExhaustiveTestStore(initialState: 0) {
+      Reduce<Int, Int> { _, action in
+        action == 0 ? .publisher { subject } : .none
+      }
+    }
+    await store.send(0)
+    await store.withExhaustiveAssertions {
+      await withKnownIssue {
+        DispatchQueue.main.async {
+          subject.send(1)
+          subject.send(completion: .finished)
+        }
+        await store.finish()
+      } matching: { issue in
+        issue.description.contains("1 unexpected action")
+      }
+    }
+  }
+
+  @Test
   func refusesAReadWhenTheCallerIsCancelled() async {
     let store = NonExhaustiveTestStore(initialState: 0) {
       Reduce<Int, Bool> { _, _ in .none }
