@@ -66,7 +66,7 @@ struct TestStoreSettlementTests {
   }
 
   @Test
-  func refusesAReadBeforeAScheduledPublisherSubscribes() async throws {
+  func refusesSettlementAndExhaustiveFinishBeforeAScheduledPublisherSubscribes() async throws {
     let scheduler = DispatchQueue.test
     let store = NonExhaustiveTestStore(initialState: 0) {
       Reduce<Int, Bool> { state, action in
@@ -83,6 +83,13 @@ struct TestStoreSettlementTests {
       try await store.settledState(timeout: .zero)
     }
 
+    await store.withExhaustiveAssertions {
+      await withKnownIssue {
+        await store.finish(timeout: .zero)
+      } matching: { issue in
+        issue.description.contains("still effects in-flight")
+      }
+    }
     await scheduler.advance()
     let state = try await store.settledState()
     #expect(state == 1)

@@ -600,8 +600,8 @@ public final class TestStoreWithMode<State: Equatable, Action, Mode: TestStoreMo
 
   private var hasPendingEffects: Bool {
     // Subscriptions can start late, and dismissal clears the test reducer's tracking.
-    // Only the action-exhaustive mode forbids intentionally skipping effects.
-    if Mode.self == ActionExhaustiveTestStoreMode.self {
+    // Preserve explicit effect skips on the original TestStore.
+    if self.assertionExhaustivity == .on && Mode.self != ExhaustiveTestStoreMode.self {
       return !self.store.effectCancellables.isEmpty
     }
     return !self.reducer.inFlightEffects.isEmpty
