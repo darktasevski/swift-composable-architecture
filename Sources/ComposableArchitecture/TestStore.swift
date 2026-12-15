@@ -557,7 +557,7 @@ public final class TestStoreWithMode<State: Equatable, Action, Mode: TestStoreMo
     let clock = ContinuousClock()
     let deadline = clock.now.advanced(by: duration)
     await Task.megaYield()
-    while !self.reducer.inFlightEffects.isEmpty {
+    while self.hasPendingEffects {
       guard clock.now < deadline
       else {
         let timeoutMessage =
@@ -598,6 +598,15 @@ public final class TestStoreWithMode<State: Equatable, Action, Mode: TestStoreMo
     mainActorNow { self.completed() }
   }
 
+  private var hasPendingEffects: Bool {
+    // Subscriptions can start late, and dismissal clears the test reducer's tracking.
+    // Only the action-exhaustive mode forbids intentionally skipping effects.
+    if Mode.self == ActionExhaustiveTestStoreMode.self {
+      return !self.store.effectCancellables.isEmpty
+    }
+    return !self.reducer.inFlightEffects.isEmpty
+  }
+
   func completed() {
     self.assertNoReceivedActions(
       fileID: self.fileID,
@@ -606,6 +615,15 @@ public final class TestStoreWithMode<State: Equatable, Action, Mode: TestStoreMo
       column: self.column
     )
     Task.cancel(id: OnFirstAppearID())
+    if self.reducer.inFlightEffects.isEmpty && self.hasPendingEffects {
+      reportIssueHelper(
+        "An effect is still running. Complete it and await store.finish() before ending the test.",
+        fileID: self.fileID,
+        filePath: self.filePath,
+        line: self.line,
+        column: self.column
+      )
+    }
     for effect in self.reducer.inFlightEffects {
       reportIssueHelper(
         """

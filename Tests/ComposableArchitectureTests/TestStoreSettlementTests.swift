@@ -89,6 +89,71 @@ struct TestStoreSettlementTests {
   }
 
   @Test
+  func exhaustiveFinishWaitsForScheduledSubscriptions() async {
+    let scheduler = DispatchQueue.test
+    let store = ActionExhaustiveTestStore(initialState: 0) {
+      Reduce<Int, Bool> { state, action in
+        if action {
+          return .publisher { Just(false).subscribe(on: scheduler) }
+        }
+        state += 1
+        return .none
+      }
+    }
+
+    await store.send(true) { #expect($0 == 0) }
+    await withKnownIssue {
+      await store.finish(timeout: .zero)
+    } matching: { issue in
+      issue.description.contains("still effects in-flight")
+    }
+    await scheduler.advance()
+    await store.receive(false) { #expect($0 == 1) }
+    await store.finish()
+  }
+
+  @Test
+  func exhaustiveFinishStillWaitsForLiveEffectsAfterDismissal() async {
+    let (stream, continuation) = AsyncStream<Void>.makeStream()
+    let store = ActionExhaustiveTestStore(initialState: 0) {
+      Reduce<Int, Bool> { _, start in
+        @Dependency(\.dismiss) var dismiss
+        if start {
+          return .run { _ in
+            for await _ in stream {}
+          }
+        }
+        return .run { _ in await dismiss() }
+      }
+    }
+    await store.send(true)
+    await store.send(false).finish()
+    await withKnownIssue {
+      await store.finish(timeout: .zero)
+    } matching: { issue in
+      issue.description.contains("still effects in-flight")
+    }
+    continuation.finish()
+    await store.finish()
+  }
+
+  @Test
+  func exhaustiveTeardownRejectsUnfinishedScheduledSubscriptions() async {
+    let scheduler = DispatchQueue.test
+    await withKnownIssue {
+      let store = ActionExhaustiveTestStore(initialState: 0) {
+        Reduce<Int, Bool> { _, action in
+          action ? .publisher { Just(false).subscribe(on: scheduler) } : .none
+        }
+      }
+      await store.send(true)
+    } matching: { issue in
+      issue.description.contains("still running")
+    }
+    await scheduler.advance()
+  }
+
+  @Test
   func refusesCompletionAfterTheDeadlineWhileTheMainActorWasBusy() async throws {
     let subject = PassthroughSubject<Int, Never>()
     let store = NonExhaustiveTestStore(initialState: 0) {
