@@ -260,19 +260,13 @@ import IssueReporting
 /// core library.
 ///
 /// With ``TestStore``, you must assert on each state change and action sent by effects, and wait
-/// for all effects to complete. Choose ``NonExhaustiveTestStore`` when the test only needs to
-/// assert on part of the feature's behavior:
+/// for all effects to complete. Choose the store based on the evidence the test needs.
 ///
-///   * The trailing closures of ``send(_:assert:fileID:file:line:column:)-8f2pl`` and
-///     ``receive(_:timeout:assert:fileID:file:line:column:)-8zqxk`` no longer need to assert on all
-///     state changes. They can assert on any subset of changes, and only if they make an incorrect
-///     mutation will a test failure be reported.
-///   * The ``send(_:assert:fileID:file:line:column:)-8f2pl`` and
-///     ``receive(_:timeout:assert:fileID:file:line:column:)-8zqxk`` methods are allowed to be
-///     called even when actions have been received from effects that have not been asserted on yet.
-///     Any pending actions will be cleared.
-///   * Tests are allowed to finish with unasserted, received actions and in-flight effects. No test
-///     failures will be reported.
+///   * An ``ActionExhaustiveTestStore`` requires every action in order and tracks every effect.
+///     Its `send` and `receive` assertions can check selected fields at that action.
+///   * A ``NonExhaustiveTestStore`` can skip actions and finish with effects in flight. It exposes
+///     state only through `settledState()`, after effects finish and queued actions are folded.
+///
 ///
 /// This style of testing is most useful for testing the integration of multiple features where you
 /// want to focus on just a certain slice of the behavior. Exhaustive testing can still be important
@@ -350,9 +344,9 @@ import IssueReporting
 /// }
 ///
 /// await store.send(\.login.submitButtonTapped)
-/// await store.receive(\.login.delegate.didLogin) {
-///   $0.selectedTab = .activity
-/// }
+/// await store.receive(\.login.delegate.didLogin)
+/// let finalState = try await store.settledState()
+/// #expect(finalState.selectedTab == .activity)
 /// ```
 ///
 /// In particular, we did not assert on how the login's state changed or how the login's effects fed
@@ -460,7 +454,9 @@ public final class TestStoreWithMode<State: Equatable, Action, Mode: TestStoreMo
     _modify { yield &self.reducer.dependencies }
   }
 
-  private var assertionExhaustivity = Mode.initialExhaustivity
+  private var assertionExhaustivity: Exhaustivity =
+    Mode.ActionMode.self == ExhaustiveTestStoreMode.self ? .on : .off
+  private var checksEveryStateChange = Mode.self != ActionExhaustiveTestStoreMode.self
 
   /// Serializes all async work to the main thread for the lifetime of the test store.
   public var useMainSerialExecutor: Bool {
@@ -751,21 +747,33 @@ public final class TestStoreWithMode<State: Equatable, Action, Mode: TestStoreMo
   }
 }
 
-/// The default assertion mode for a test store.
+/// Selects which action assertions a test store supports.
 public protocol TestStoreMode {
-  /// The assertion mode applied when the store is constructed.
-  static var initialExhaustivity: Exhaustivity { get }
+  associatedtype ActionMode
 }
 
 /// Requires assertions on all state changes, actions, and effects.
 public enum ExhaustiveTestStoreMode: TestStoreMode {
-  public static let initialExhaustivity: Exhaustivity = .on
+  public typealias ActionMode = ExhaustiveTestStoreMode
 }
 
-/// Allows partial assertions and requires effect settlement for final state reads.
-public enum NonExhaustiveTestStoreMode: TestStoreMode {
-  public static let initialExhaustivity: Exhaustivity = .off
+/// Requires every action and effect to be accounted for, with selected state assertions.
+public enum ActionExhaustiveTestStoreMode: TestStoreMode {
+  public typealias ActionMode = ExhaustiveTestStoreMode
 }
+
+/// Allows actions to be skipped and exposes state only after settlement.
+public enum NonExhaustiveTestStoreMode: TestStoreMode {
+  public typealias ActionMode = NonExhaustiveTestStoreMode
+}
+
+/// Checks every action in order and every effect at teardown. An action assertion checks
+/// the fields it names. Use `withExhaustiveAssertions` to check every state change as well.
+public typealias ActionExhaustiveTestStore<State: Equatable, Action> =
+  TestStoreWithMode<State, Action, ActionExhaustiveTestStoreMode>
+
+public typealias ActionExhaustiveTestStoreOf<R: Reducer> =
+  ActionExhaustiveTestStore<R.State, R.Action> where R.State: Equatable
 
 /// An exhaustive test store with direct access to its assertion state.
 public typealias TestStore<State: Equatable, Action> =
@@ -829,12 +837,14 @@ extension TestStoreWithMode where Mode == ExhaustiveTestStoreMode {
 
 public enum TestStoreSettlementError: Error {
   case effectsStillRunning(timeout: Duration)
+  case unhandledActions(count: Int)
 }
 
-extension TestStoreWithMode where Mode == NonExhaustiveTestStoreMode {
+extension TestStoreWithMode {
   /// Waits for all effects and incorporates their actions before returning the state.
   ///
-  /// Throws if the effects do not finish within the given timeout or the wait is cancelled.
+  /// Throws if effects time out, the wait is cancelled, or a store requiring exhaustive
+  /// actions still has unhandled actions. Receive those actions before trying again.
   public func settledState(
     timeout: Duration? = nil,
     fileID: StaticString = #fileID,
@@ -854,6 +864,9 @@ extension TestStoreWithMode where Mode == NonExhaustiveTestStoreMode {
         throw TestStoreSettlementError.effectsStillRunning(timeout: timeout)
       }
     }
+    if self.assertionExhaustivity == .on, !self.reducer.receivedActions.isEmpty {
+      throw TestStoreSettlementError.unhandledActions(count: self.reducer.receivedActions.count)
+    }
     self._skipReceivedActions(
       strict: false, fileID: fileID, file: filePath, line: line, column: column
     )
@@ -865,7 +878,12 @@ extension TestStoreWithMode where Mode == NonExhaustiveTestStoreMode {
     operation: () async throws -> sending R
   ) async rethrows -> R {
     let previous = self.assertionExhaustivity
-    defer { self.assertionExhaustivity = previous }
+    let previousStateChecks = self.checksEveryStateChange
+    defer {
+      self.assertionExhaustivity = previous
+      self.checksEveryStateChange = previousStateChecks
+    }
+    self.checksEveryStateChange = true
     self.assertionExhaustivity = .on
     return try await operation()
   }
@@ -968,6 +986,35 @@ extension TestStoreWithMode {
   ///   sending the action.
   @discardableResult
   public func send(
+    _ action: Action,
+    assert updateStateToExpectedResult: ((_ state: inout State) throws -> Void)? = nil,
+    fileID: StaticString = #fileID,
+    file filePath: StaticString = #filePath,
+    line: UInt = #line,
+    column: UInt = #column
+  ) async -> TestStoreTask
+  where Mode.ActionMode == ExhaustiveTestStoreMode {
+    await self._send(
+      action, assert: updateStateToExpectedResult,
+      fileID: fileID, file: filePath, line: line, column: column
+    )
+  }
+
+  @discardableResult
+  public func send(
+    _ action: Action,
+    fileID: StaticString = #fileID,
+    file filePath: StaticString = #filePath,
+    line: UInt = #line,
+    column: UInt = #column
+  ) async -> TestStoreTask {
+    await self._send(
+      action, assert: nil,
+      fileID: fileID, file: filePath, line: line, column: column
+    )
+  }
+
+  private func _send(
     _ action: Action,
     assert updateStateToExpectedResult: ((_ state: inout State) throws -> Void)? = nil,
     fileID: StaticString = #fileID,
@@ -1129,6 +1176,9 @@ extension TestStoreWithMode {
     line: UInt,
     column: UInt
   ) throws {
+    let previous = self.assertionExhaustivity
+    if !self.checksEveryStateChange { self.assertionExhaustivity = .off }
+    defer { self.assertionExhaustivity = previous }
     try self.sharedChangeTracker.assert {
       let skipUnnecessaryModifyFailure =
         skipUnnecessaryModifyFailure
@@ -1370,11 +1420,31 @@ extension TestStoreWithMode where Action: Equatable {
     file filePath: StaticString = #filePath,
     line: UInt = #line,
     column: UInt = #column
-  ) async {
+  ) async
+  where Mode.ActionMode == ExhaustiveTestStoreMode {
     await self._receiveExpectedAction(
       expectedAction,
       timeout: duration,
       assert: updateStateToExpectedResult,
+      fileID: fileID,
+      file: filePath,
+      line: line,
+      column: column
+    )
+  }
+
+  public func receive(
+    _ expectedAction: Action,
+    timeout duration: Duration? = nil,
+    fileID: StaticString = #fileID,
+    file filePath: StaticString = #filePath,
+    line: UInt = #line,
+    column: UInt = #column
+  ) async {
+    await self._receiveExpectedAction(
+      expectedAction,
+      timeout: duration,
+      assert: nil,
       fileID: fileID,
       file: filePath,
       line: line,
@@ -1560,11 +1630,32 @@ extension TestStoreWithMode {
     file filePath: StaticString = #filePath,
     line: UInt = #line,
     column: UInt = #column
-  ) async {
+  ) async
+  where Mode.ActionMode == ExhaustiveTestStoreMode {
     await self._receiveMatchingAction(
       isMatching,
       timeout: duration,
       assert: updateStateToExpectedResult,
+      fileID: fileID,
+      file: filePath,
+      line: line,
+      column: column
+    )
+  }
+
+  @_disfavoredOverload
+  public func receive(
+    _ isMatching: (_ action: Action) -> Bool,
+    timeout duration: Duration? = nil,
+    fileID: StaticString = #fileID,
+    file filePath: StaticString = #filePath,
+    line: UInt = #line,
+    column: UInt = #column
+  ) async {
+    await self._receiveMatchingAction(
+      isMatching,
+      timeout: duration,
+      assert: nil,
       fileID: fileID,
       file: filePath,
       line: line,
@@ -1661,11 +1752,32 @@ extension TestStoreWithMode {
     file filePath: StaticString = #filePath,
     line: UInt = #line,
     column: UInt = #column
-  ) async {
+  ) async
+  where Mode.ActionMode == ExhaustiveTestStoreMode {
     await self._receive(
       AnyCasePath(actionCase),
       timeout: duration,
       assert: updateStateToExpectedResult,
+      fileID: fileID,
+      file: filePath,
+      line: line,
+      column: column
+    )
+  }
+
+  @_disfavoredOverload
+  public func receive<Value>(
+    _ actionCase: CaseKeyPath<Action, Value>,
+    timeout duration: Duration? = nil,
+    fileID: StaticString = #fileID,
+    file filePath: StaticString = #filePath,
+    line: UInt = #line,
+    column: UInt = #column
+  ) async {
+    await self._receive(
+      AnyCasePath(actionCase),
+      timeout: duration,
+      assert: nil,
       fileID: fileID,
       file: filePath,
       line: line,
@@ -1748,6 +1860,40 @@ extension TestStoreWithMode {
   ///   - column: The column.
   @_disfavoredOverload
   public func receive<Value: Equatable>(
+    _ actionCase: CaseKeyPath<Action, Value>,
+    _ value: Value,
+    timeout duration: Duration? = nil,
+    assert updateStateToExpectedResult: ((_ state: inout State) throws -> Void)? = nil,
+    fileID: StaticString = #fileID,
+    file filePath: StaticString = #filePath,
+    line: UInt = #line,
+    column: UInt = #column
+  ) async
+  where Action: CasePathable, Mode.ActionMode == ExhaustiveTestStoreMode {
+    await self._receiveCaseValue(
+      actionCase, value, timeout: duration, assert: updateStateToExpectedResult,
+      fileID: fileID, file: filePath, line: line, column: column
+    )
+  }
+
+  @_disfavoredOverload
+  public func receive<Value: Equatable>(
+    _ actionCase: CaseKeyPath<Action, Value>,
+    _ value: Value,
+    timeout duration: Duration? = nil,
+    fileID: StaticString = #fileID,
+    file filePath: StaticString = #filePath,
+    line: UInt = #line,
+    column: UInt = #column
+  ) async
+  where Action: CasePathable {
+    await self._receiveCaseValue(
+      actionCase, value, timeout: duration, assert: nil,
+      fileID: fileID, file: filePath, line: line, column: column
+    )
+  }
+
+  private func _receiveCaseValue<Value: Equatable>(
     _ actionCase: CaseKeyPath<Action, Value>,
     _ value: Value,
     timeout duration: Duration? = nil,
@@ -2012,10 +2158,30 @@ extension TestStoreWithMode {
     file filePath: StaticString = #filePath,
     line: UInt = #line,
     column: UInt = #column
-  ) async -> TestStoreTask {
+  ) async -> TestStoreTask
+  where Mode.ActionMode == ExhaustiveTestStoreMode {
     await self.send(
       action(),
       assert: updateStateToExpectedResult,
+      fileID: fileID,
+      file: filePath,
+      line: line,
+      column: column
+    )
+  }
+
+  @_disfavoredOverload
+  @discardableResult
+  public func send(
+    _ action: CaseKeyPath<Action, Void>,
+    fileID: StaticString = #fileID,
+    file filePath: StaticString = #filePath,
+    line: UInt = #line,
+    column: UInt = #column
+  ) async -> TestStoreTask {
+    await self._send(
+      action(),
+      assert: nil,
       fileID: fileID,
       file: filePath,
       line: line,
@@ -2063,10 +2229,31 @@ extension TestStoreWithMode {
     file filePath: StaticString = #filePath,
     line: UInt = #line,
     column: UInt = #column
-  ) async -> TestStoreTask {
+  ) async -> TestStoreTask
+  where Mode.ActionMode == ExhaustiveTestStoreMode {
     await self.send(
       action(value),
       assert: updateStateToExpectedResult,
+      fileID: fileID,
+      file: filePath,
+      line: line,
+      column: column
+    )
+  }
+
+  @_disfavoredOverload
+  @discardableResult
+  public func send<Value>(
+    _ action: CaseKeyPath<Action, Value>,
+    _ value: Value,
+    fileID: StaticString = #fileID,
+    file filePath: StaticString = #filePath,
+    line: UInt = #line,
+    column: UInt = #column
+  ) async -> TestStoreTask {
+    await self._send(
+      action(value),
+      assert: nil,
       fileID: fileID,
       file: filePath,
       line: line,

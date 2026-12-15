@@ -140,6 +140,28 @@ struct TestStoreSettlementTests {
   }
 
   @Test
+  func intermediateAssertionsRequireEveryActionEvenAtSettlement() async throws {
+    let store = ActionExhaustiveTestStore(initialState: 0) {
+      Reduce<Int, Int> { state, action in
+        state += action
+        return action == 1 ? .send(2) : .none
+      }
+    }
+    await store.send(1) { #expect($0 == 1) }
+    await withKnownIssue {
+      await store.finish()
+    } matching: { issue in
+      issue.description.contains("1 unexpected action")
+    }
+    await #expect(throws: TestStoreSettlementError.self) {
+      try await store.settledState()
+    }
+    await store.receive(2) { #expect($0 == 3) }
+    let state = try await store.settledState()
+    #expect(state == 3)
+  }
+
+  @Test
   func refusesAReadWhenTheCallerIsCancelled() async {
     let store = NonExhaustiveTestStore(initialState: 0) {
       Reduce<Int, Bool> { _, _ in .none }
