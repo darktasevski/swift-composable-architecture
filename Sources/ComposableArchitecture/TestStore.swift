@@ -752,8 +752,11 @@ public protocol TestStoreMode {
   associatedtype ActionMode
 }
 
+/// Modes with an explicit opt-out from tracking actions and effects.
+public protocol TestStoreSkippingMode: TestStoreMode {}
+
 /// Requires assertions on all state changes, actions, and effects.
-public enum ExhaustiveTestStoreMode: TestStoreMode {
+public enum ExhaustiveTestStoreMode: TestStoreSkippingMode {
   public typealias ActionMode = ExhaustiveTestStoreMode
 }
 
@@ -763,7 +766,7 @@ public enum ActionExhaustiveTestStoreMode: TestStoreMode {
 }
 
 /// Allows actions to be skipped and exposes state only after settlement.
-public enum NonExhaustiveTestStoreMode: TestStoreMode {
+public enum NonExhaustiveTestStoreMode: TestStoreSkippingMode {
   public typealias ActionMode = NonExhaustiveTestStoreMode
 }
 
@@ -1054,7 +1057,10 @@ extension TestStoreWithMode {
       case .on:
         break
       case .off(showSkippedAssertions: true):
-        await self.skipReceivedActions(strict: false)
+        await Task.megaYield()
+        self._skipReceivedActions(
+          strict: false, fileID: fileID, file: filePath, line: line, column: column
+        )
       case .off(showSkippedAssertions: false):
         self.reducer.receivedActions = []
       }
@@ -2295,7 +2301,7 @@ extension TestStoreWithMode {
     file filePath: StaticString = #filePath,
     line: UInt = #line,
     column: UInt = #column
-  ) async {
+  ) async where Mode: TestStoreSkippingMode {
     await Task.megaYield()
     _ = {
       self._skipReceivedActions(
@@ -2384,7 +2390,7 @@ extension TestStoreWithMode {
     file filePath: StaticString = #filePath,
     line: UInt = #line,
     column: UInt = #column
-  ) async {
+  ) async where Mode: TestStoreSkippingMode {
     await Task.megaYield()
     _ = {
       self._skipInFlightEffects(
